@@ -49,13 +49,41 @@ function getContactGHLLink(contactId) {
   return `https://app.gohighlevel.com/v2/location/${process.env.GHL_LOCATION_ID}/contacts/detail/${contactId}`;
 }
 
+// ── Phone + country helpers ─────────────────────────────────────────────
+// Keeps E.164 format (e.g. +15734307820) and strips spaces, dashes, brackets
+function normalizePhone(raw) {
+  if (!raw) return '';
+  let p = String(raw).trim().replace(/[^\d+]/g, '');
+  if (!p) return '';
+  if (p.startsWith('00')) p = '+' + p.slice(2);
+  if (!p.startsWith('+')) p = '+' + p;
+  return p;
+}
+
+// +1 → US, +44 → GB (country used by GHL to route SMS through the right number)
+function countryFromPhone(phone) {
+  if (!phone) return undefined;
+  if (phone.startsWith('+1')) return 'US';
+  if (phone.startsWith('+44')) return 'GB';
+  return undefined;
+}
+
+// Match each answer to its question by field ID (positional matching breaks
+// when Typeform logic jumps skip questions). Falls back to position.
+function buildFieldLookup(fields_def) {
+  const byId = {};
+  fields_def.forEach(f => { if (f?.id) byId[f.id] = f; });
+  return (answer, index) => byId[answer?.field?.id] || fields_def[index];
+}
+
 function determineQualification(answers, fields_def) {
+  const getField = buildFieldLookup(fields_def);
   let isQualified = false;
   let hasHighRevenue = false;
   let hasAdBudget = false;
 
   answers.forEach((answer, index) => {
-    const fieldDef = fields_def[index];
+    const fieldDef = getField(answer, index);
     const titleLower = (fieldDef?.title || '').toLowerCase();
     let value = '';
     if (answer.type === 'choice') value = answer.choice?.label || '';
@@ -117,11 +145,11 @@ async function createGHLContact(contactData) {
       }
     );
     console.log('GHL contact created:', response.data?.contact?.id);
-    return response.data?.contact;
+    return { ...response.data?.contact, existing: false };
   } catch (err) {
     if (err.response?.status === 400 && err.response?.data?.meta?.contactId) {
       console.log('GHL contact already exists:', err.response.data.meta.contactId);
-      return { id: err.response.data.meta.contactId };
+      return { id: err.response.data.meta.contactId, existing: true };
     }
     console.error('GHL contact error:', err.response?.status, JSON.stringify(err.response?.data));
     return null;
@@ -255,12 +283,14 @@ router.post('/webhook', async (req, res) => {
     const answers = payload.form_response?.answers || [];
     const fields_def = payload.form_response?.definition?.fields || [];
     const hidden = payload.form_response?.hidden || {};
+    const getField = buildFieldLookup(fields_def);
 
     const discordFields = [];
     let hasCalendly = false;
     let firstName = '';
     let lastName = '';
     let email = '';
+    let phone = '';
     let companyName = '';
     let calendlyValue = '';
     const noteLines = ['📋 TikTok Shop Application:\n'];
@@ -271,7 +301,7 @@ router.post('/webhook', async (req, res) => {
     const qualification = determineQualification(answers, fields_def);
 
     answers.forEach((answer, index) => {
-      const fieldDef = fields_def[index];
+      const fieldDef = getField(answer, index);
       const rawTitle = fieldDef?.title || `Question ${index + 1}`;
       const fieldTitle = abbreviateTitle(rawTitle);
       let value = '';
@@ -279,7 +309,10 @@ router.post('/webhook', async (req, res) => {
       switch (answer.type) {
         case 'text': value = answer.text || ''; break;
         case 'email': value = answer.email || ''; email = value; break;
-        case 'phone_number': value = answer.phone_number || ''; break;
+        case 'phone_number':
+          value = answer.phone_number || '';
+          if (!phone) phone = normalizePhone(value);
+          break;
         case 'choice': value = answer.choice?.label || ''; break;
         case 'choices': value = answer.choices?.labels?.join(', ') || ''; break;
         case 'boolean': value = answer.boolean ? 'Yes' : 'No'; break;
@@ -306,6 +339,10 @@ router.post('/webhook', async (req, res) => {
       if (titleLower.includes('first name')) firstName = value;
       if (titleLower.includes('last name')) lastName = value;
       if (titleLower.includes('brand name')) companyName = value;
+      // Fallback: phone asked as a text question
+      if (!phone && (titleLower.includes('phone') || titleLower.includes('mobile')) && value) {
+        phone = normalizePhone(value);
+      }
 
       if (value) {
         noteLines.push(`${fieldTitle}: ${value}`);
@@ -317,10 +354,12 @@ router.post('/webhook', async (req, res) => {
       }
     });
 
+    const country = countryFromPhone(phone);
+
     // UTM / hidden fields
     if (hidden && Object.keys(hidden).length > 0) {
       const utmLines = Object.entries(hidden)
-        .filter(([k, v]) => v && v.trim() && v !== 'hidden_value')
+        .filter(([k, v]) => v && String(v).trim() && v !== 'hidden_value')
         .map(([k, v]) => `**${k}:** ${v}`)
         .join('\n');
       if (utmLines) {
@@ -331,7 +370,7 @@ router.post('/webhook', async (req, res) => {
 
     const noteText = noteLines.join('\n');
 
-    const contact = await createGHLContact({
+    const contactData = {
       firstName,
       lastName,
       email,
@@ -339,7 +378,21 @@ router.post('/webhook', async (req, res) => {
       locationId: process.env.GHL_LOCATION_ID,
       source: 'typeform',
       tags: ['typeform-lead'],
-    });
+    };
+    if (phone) contactData.phone = phone;
+    if (country) contactData.country = country;
+
+    console.log(`Typeform lead: ${email} | phone: ${phone || 'none'} | country: ${country || 'none'}`);
+
+    const contact = await createGHLContact(contactData);
+
+    // Contact already existed → POST didn't change it, so write phone/country now
+    if (contact?.id && contact.existing && (phone || country)) {
+      const fix = {};
+      if (phone) fix.phone = phone;
+      if (country) fix.country = country;
+      await updateGHLContact(contact.id, fix);
+    }
 
     const fullName = `${firstName} ${lastName}`.trim() || companyName || email;
     if (contact?.id) {
@@ -352,6 +405,8 @@ router.post('/webhook', async (req, res) => {
         const updateData = { tags: ['typeform-lead', 'typeform-booked'] };
         if (firstName) updateData.firstName = firstName;
         if (lastName) updateData.lastName = lastName;
+        if (phone) updateData.phone = phone;
+        if (country) updateData.country = country;
         await updateGHLContact(contact.id, updateData);
 
         const existing = await findAndUpdateOpportunityStage(contact.id, process.env.GHL_PIPELINE_BOOKED_STAGE_ID);
